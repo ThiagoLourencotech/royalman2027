@@ -8,4 +8,5 @@ window.FIREBASE_CONFIG = {
   storageBucket: "royalman-c33c0.firebasestorage.app",
   messagingSenderId: "166111416933",
   appId: "1:166111416933:web:cc1e8f40296d4216422c8c"
+  "functions": { "source": "functions" }
 };
