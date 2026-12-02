@@ -371,6 +371,8 @@ table.t input[type=checkbox]{width:16px;height:16px;accent-color:var(--gold)}
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-functions-compat.js"></script>
+<script src="https://sdk.mercadopago.com/js/v2"></script>
 <script src="firebase-config.js"></script>
 <script>
 "use strict";
@@ -574,9 +576,9 @@ function seed(){
 /* ================= FIREBASE / DADOS ================= */
 const CFG = window.FIREBASE_CONFIG || {};
 const CONFIGURED = !!(CFG.apiKey && !/COLE/i.test(CFG.apiKey) && CFG.projectId && !/COLE/i.test(CFG.projectId));
-let fb = null, auth = null, db = null;
+let fb = null, auth = null, db = null, fn = null;
 if (CONFIGURED && window.firebase){
-  try { fb = firebase.initializeApp(CFG); auth = firebase.auth(); db = firebase.firestore(); } catch(e){ console.error(e); }
+  try { fb = firebase.initializeApp(CFG); auth = firebase.auth(); db = firebase.firestore(); try { fn = fb.functions("southamerica-east1"); } catch(e){ console.error(e); } } catch(e){ console.error(e); }
 }
 const CART_KEY = "royalman_cart_v1";
 function defaultSettings(){
@@ -599,7 +601,7 @@ function serPub(){
   return jclone({storeName:s.storeName, domain:s.domain, contactEmail:s.contactEmail, phone:s.phone, cnpj:s.cnpj, address:s.address,
     instagram:s.instagram, facebook:s.facebook, tiktok:s.tiktok, notice:s.notice, freeOver:+s.freeOver||0, flatShip:+s.flatShip||0, shipDays:s.shipDays,
     methods:s.methods, installments:s.installments, pixDiscount:s.pixDiscount, templates:s.templates, theme:s.theme,
-    pix:{type:s.bank.pixType, key:s.bank.pixKey, holder:s.bank.holder, city:s.bank.city || ""}});
+    pix:{type:s.bank.pixType, key:s.bank.pixKey, holder:s.bank.holder, city:s.bank.city || ""}, mp:{publicKey:(s.gateway && s.gateway.publicKey) || ""}});
 }
 function serPriv(){
   const s = S.settings, b = s.bank;
@@ -609,6 +611,7 @@ function applyPub(d){
   const s = S.settings, def = defaultSettings();
   ["storeName","domain","contactEmail","phone","cnpj","address","instagram","facebook","tiktok","notice","freeOver","flatShip","shipDays","installments","pixDiscount"].forEach(k => { if (d[k] !== undefined) s[k] = d[k]; });
   s.methods = Object.assign({}, def.methods, d.methods || {});
+  if (d.mp && d.mp.publicKey){ s.gateway = s.gateway || {}; s.gateway.publicKey = d.mp.publicKey; }
   s.templates = Object.assign({}, def.templates, d.templates || {});
   s.theme = Object.assign(clone(DEFAULT_THEME), d.theme || {});
   if (d.pix){ s.bank.pixType = d.pix.type || "CNPJ"; s.bank.pixKey = d.pix.key || ""; s.bank.holder = d.pix.holder || ""; s.bank.city = d.pix.city || ""; }
@@ -654,7 +657,7 @@ async function flush(){
       const cseen = new Set();
       S.coupons.forEach(c => { const k = c.code; cseen.add(k); const j = JSON.stringify(jclone(c)); if (j !== synced.coupons[k]){ synced.coupons[k] = j; w.push(db.doc("coupons/" + k).set(JSON.parse(j))); } });
       Object.keys(synced.coupons).forEach(k => { if (!cseen.has(k)){ delete synced.coupons[k]; w.push(db.doc("coupons/" + k).delete()); } });
-      S.orders.forEach(o => { const j = JSON.stringify(serOrder(o)); if (synced.orders[o.num] && j !== synced.orders[o.num]){ synced.orders[o.num] = j; w.push(db.doc("orders/" + o.num).set(JSON.parse(j))); } });
+      S.orders.forEach(o => { const j = JSON.stringify(serOrder(o)); if (synced.orders[o.num] && j !== synced.orders[o.num]){ const old = JSON.parse(synced.orders[o.num]), cur = JSON.parse(j), ch = {}; Object.keys(cur).forEach(k => { if (JSON.stringify(cur[k]) !== JSON.stringify(old[k])) ch[k] = cur[k]; }); synced.orders[o.num] = j; if (Object.keys(ch).length) w.push(db.doc("orders/" + o.num).update(ch)); } });
     } else if (me){
       S.orders.forEach(o => {
         if (o.customerId !== me || !synced.orders[o.num]) return;
@@ -682,9 +685,9 @@ let rerTimer = null, rerPending = false;
 const typing = () => { const a = document.activeElement; return a && a.closest && a.closest("#app") && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName); };
 function softRender(){
   clearTimeout(rerTimer);
-  rerTimer = setTimeout(() => { if (typing()) { rerPending = true; return; } rerPending = false; render(); }, 60);
+  rerTimer = setTimeout(() => { if (typing() || cardHold()) { rerPending = true; return; } rerPending = false; render(); }, 60);
 }
-document.addEventListener("focusout", () => setTimeout(() => { if (rerPending && !typing()){ rerPending = false; render(); } }, 120));
+document.addEventListener("focusout", () => setTimeout(() => { if (rerPending && !typing() && !cardHold()){ rerPending = false; render(); } }, 120));
 
 let unsubs = [];
 function stopAll(){ unsubs.forEach(u => { try { u(); } catch(e){} }); unsubs = []; }
@@ -761,6 +764,30 @@ function authMsg(e){
 
 /* ================= DOMAIN ================= */
 const prod = id => S.products.find(p => p.id === id);
+/* ---- Mercado Pago ---- */
+const mpOn = () => !!(fn && S.settings.gateway && S.settings.gateway.publicKey);
+const cardOn = () => mpOn() && typeof window.MercadoPago === "function";
+const callFn = (name, data) => fn.httpsCallable(name)(data).then(r => r.data);
+const fnMsg = e => (e && e.message && !/^internal$/i.test(e.message)) ? e.message : "Não foi possível concluir. Tente de novo em instantes.";
+const mpErr = {}, mpBusy = {};
+let cardNum = null, cardCtl = null, refundReq = "";
+function unmountCard(){ if (cardCtl){ try { cardCtl.unmount(); } catch(e){} } cardCtl = null; cardNum = null; }
+const cardHold = () => { if (!cardNum || !document.getElementById("mp-card")) return false; const o = S.orders.find(x => x.num === cardNum); return !!o && o.payment.status === "pendente"; };
+const CARD_MSG = {cc_rejected_insufficient_amount:"Cartão sem limite suficiente.", cc_rejected_bad_filled_security_code:"Código de segurança incorreto.", cc_rejected_bad_filled_date:"Validade incorreta.", cc_rejected_bad_filled_card_number:"Número do cartão incorreto.", cc_rejected_bad_filled_other:"Confira os dados do cartão.", cc_rejected_call_for_authorize:"O banco pediu autorização. Ligue para o banco do cartão e tente de novo.", cc_rejected_card_disabled:"Cartão bloqueado. Fale com o banco do cartão.", cc_rejected_duplicated_payment:"Este pagamento já foi feito.", cc_rejected_high_risk:"Pagamento recusado. Use outro cartão ou pague com Pix.", cc_rejected_max_attempts:"Limite de tentativas atingido. Use outro cartão ou pague com Pix."};
+const cardMsg = d => CARD_MSG[d] || "Pagamento recusado. Confira os dados ou use outro cartão.";
+async function mountCard(o){
+  if (!document.getElementById("mp-card")) return;
+  unmountCard(); cardNum = o.num;
+  try {
+    const mp = new MercadoPago(S.settings.gateway.publicKey, {locale:"pt-BR"});
+    const ctl = await mp.bricks().create("cardPayment", "mp-card", {
+      initialization:{amount:o.total, payer:{email:o.email}},
+      customization:{paymentMethods:{maxInstallments:Math.max(1, Math.min(12, +S.settings.installments || 1)), types:{excluded:["debit_card"]}}},
+      callbacks:{ onReady(){}, onSubmit(formData){ return A.payCard(o.num, formData); }, onError(err){ console.error(err); } }
+    });
+    if (cardNum === o.num && document.getElementById("mp-card")) cardCtl = ctl; else { try { ctl.unmount(); } catch(e){} }
+  } catch(e){ console.error(e); cardNum = null; const m = document.getElementById("mp-card-msg"); if (m) m.textContent = "Não foi possível carregar o formulário do cartão. Recarregue a página."; }
+}
 const unitPrice = (p, v) => r2(((+p.price||0) + (+(v && v.extra)||0)) * (1 - (+p.discount||0)/100));
 const basePrice = (p, v) => r2((+p.price||0) + (+(v && v.extra)||0));
 const stockOf = p => p.variants.reduce((a,v) => a + (+v.stock||0), 0);
@@ -1014,7 +1041,7 @@ function viewCheckout(){
     </div>
     <div class="box"><h2>Pagamento</h2><div class="paym">
       ${m.pix ? `<label><input type="radio" name="pm" value="pix" checked> Pix${S.settings.pixDiscount ? ` <span class="badge ok">-${S.settings.pixDiscount}%</span>` : ""}</label>` : ""}
-      ${m.cartao ? `<label><input type="radio" name="pm" value="cartao" ${!m.pix?'checked':''}> Cartão de crédito</label>` : ""}
+      ${m.cartao && cardOn() ? `<label><input type="radio" name="pm" value="cartao" ${!m.pix?'checked':''}> Cartão de crédito${+S.settings.installments > 1 ? ` <span class="muted">em até ${+S.settings.installments}x</span>` : ""}</label>` : ""}
       ${m.boleto ? `<label><input type="radio" name="pm" value="boleto" ${!m.pix&&!m.cartao?'checked':''}> Boleto</label>` : ""}
     </div></div>
     <button class="btn gold block" style="padding:14px">Fazer pedido</button>
@@ -1081,28 +1108,29 @@ function viewOrderDone(num){
   const pixPending = o.method === "pix" && o.payment.status === "pendente";
   if (pixPending && !o.pixExpires){ o.pixExpires = Date.now() + 30*60e3; save(); }
   const expired = pixPending && Date.now() > o.pixExpires;
-  const pixCode = pixPending ? pixPayload(o) : "";
-  if (pixPending && !expired) afterShop = () => startPixTimer(o);
+  const useMp = mpOn(), mine = o.customerId === me;
+  const mpReady = !!(o.mp && o.mp.pixCode && o.mp.pixExpires > Date.now());
+  const pixCode = pixPending ? (useMp ? (mpReady ? o.mp.pixCode : "") : pixPayload(o)) : "";
+  const cardPending = o.method === "cartao" && o.payment.status === "pendente";
+  if (pixPending && !expired && useMp && !pixCode){ if (mine && !mpErr[o.num]) afterShop = () => A.mpPix(o.num); }
+  else if (pixPending && !expired) afterShop = () => startPixTimer(o);
+  else if (cardPending && cardOn() && mine) afterShop = () => mountCard(o);
   return `<div class="wrap" style="max-width:820px"><h1 class="page-title">${paid ? "Pedido confirmado" : "Pedido recebido"}</h1>
     <div class="box"><p style="margin:0">Pedido <b>#${o.num}</b> | ${fmtDT(o.createdAt)} | Total <b>${brl(o.total)}</b></p>
     <p class="muted" style="margin:6px 0 0">Enviamos a confirmação para ${esc(o.email)}.</p></div>
     ${pixPending ? (expired ? `<div class="box"><h2>O código Pix expirou</h2><p style="margin-top:0">O prazo de 30 minutos para pagar terminou. Gere um novo código para concluir o pedido.</p><button class="btn gold" onclick="A.newPix(${o.num})">Gerar novo código Pix</button></div>`
+    : useMp && !pixCode ? `<div class="box"><h2>Pague com Pix</h2>${mpErr[o.num] ? `<p style="margin-top:0">${esc(mpErr[o.num])}</p><button class="btn dark" onclick="A.mpPix(${o.num},true)">Tentar de novo</button>` : `<p class="muted" style="margin:0">Gerando o código Pix...</p>`}</div>`
     : `<div class="box"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:18px"><h2 style="margin:0">Pague com Pix</h2><span class="badge warn">Expira em <b id="pix-timer">30:00</b></span></div>
       <div class="pix"><div class="qrbox">${qrSVG(pixCode)}</div><div>
         <div class="pixval">${brl(o.total)}</div>
-        <ol class="steps"><li>Abra o app do seu banco e escolha <b>Pix</b>.</li><li>Escaneie o QR Code ou use o <b>Pix copia e cola</b>.</li><li>Confira o valor e o recebedor (${esc(S.settings.bank.holder || S.settings.storeName)}) e confirme.</li></ol>
+        <ol class="steps"><li>Abra o app do seu banco e escolha <b>Pix</b>.</li><li>Escaneie o QR Code ou use o <b>Pix copia e cola</b>.</li><li>${useMp ? "Confira o valor e confirme o pagamento." : `Confira o valor e o recebedor (${esc(S.settings.bank.holder || S.settings.storeName)}) e confirme.`}</li></ol>
         <label class="f" for="pixc">Pix copia e cola</label>
         <div class="copyrow"><input class="in" id="pixc" readonly value="${esc(pixCode)}" onclick="this.select()"><button class="btn dark" id="pix-copy" onclick="A.copyPix()">Copiar código</button></div>
         
-        ${!pixKey() ? `<div class="sim">A chave Pix da loja ainda não foi cadastrada (painel, em Pagamentos). Este código ainda não pode ser pago.</div>` : ""}
+        ${!useMp && !pixKey() ? `<div class="sim">A chave Pix da loja ainda não foi cadastrada (painel, em Pagamentos). Este código ainda não pode ser pago.</div>` : ""}
         <p class="hint">Esta página atualiza sozinha quando o pagamento for confirmado. Se preferir, pode fechar: o pedido fica salvo em Minha conta.</p>
       </div></div></div>`) : ""}
-    ${!paid && o.method === "cartao" ? `<div class="box"><h2>Cartão de crédito</h2><form onsubmit="A.payCard(event,${o.num})">
-      <div class="field"><label class="f" for="cc-n">Número do cartão</label><input class="in" id="cc-n" required inputmode="numeric" placeholder="0000 0000 0000 0000"></div>
-      <div class="grid3"><div class="field"><label class="f" for="cc-v">Validade</label><input class="in" id="cc-v" required placeholder="MM/AA"></div><div class="field"><label class="f" for="cc-c">CVV</label><input class="in" id="cc-c" required inputmode="numeric"></div>
-      <div class="field"><label class="f" for="cc-p">Parcelas</label><select class="in" id="cc-p">${Array.from({length:+S.settings.installments||1},(_,i)=>`<option>${i+1}x de ${brl(o.total/(i+1))}</option>`).join("")}</select></div></div>
-      <button class="btn gold block">Pagar ${brl(o.total)}</button>
-      <div class="sim">Modo demonstração: nenhum cartão é cobrado. No site no ar, os dados vão direto para o gateway (a loja nunca guarda o número do cartão).</div></form></div>` : ""}
+    ${cardPending ? `<div class="box"><h2>Cartão de crédito</h2>${cardOn() ? `<div id="mp-card"></div><p id="mp-card-msg" class="hint" style="color:var(--bad)"></p><p class="hint">Os dados do cartão vão direto para o Mercado Pago. A loja não vê nem guarda o número.</p>` : `<p class="muted" style="margin:0">O pagamento com cartão está indisponível no momento. Fale com a loja.</p>`}</div>` : ""}
     ${!paid && o.method === "boleto" ? `<div class="box"><h2>Boleto</h2><p>O boleto vence em 3 dias úteis.</p><button class="btn dark" onclick="A.simPay(${o.num})">Simular boleto compensado</button><div class="sim">Modo demonstração.</div></div>` : ""}
     ${paid ? `<div class="box"><p style="margin:0"><span class="badge ok">Pago</span> Já estamos separando seus itens. Você recebe o rastreio por e-mail.</p></div>` : ""}
     <div class="box"><h2>Itens</h2>${o.items.map(i => `<div class="row" style="display:flex;justify-content:space-between;margin:6px 0"><span>${i.qty}x ${esc(i.name)} <span class="muted">(${[i.color,i.size].filter(Boolean).map(esc).join(", ")})</span></span><span>${brl(i.price*i.qty)}</span></div>`).join("")}</div>
@@ -1459,12 +1487,12 @@ function admPayments(){
   <form class="card" onsubmit="A.saveGw(event)"><h2>Gateway de pagamento<span class="sub">Empresa que processa Pix e cartão e confirma o pagamento sozinha.</span></h2>
     <div class="field"><label class="f" for="g-p">Empresa</label><select class="in" id="g-p">${["Mercado Pago","PagBank","Asaas","Stripe","Pagar.me"].map(x => `<option ${s.gateway.provider===x?'selected':''}>${x}</option>`).join("")}</select></div>
     <div class="field"><label class="f" for="g-k">Chave pública</label><input class="in" id="g-k" value="${esc(s.gateway.publicKey)}" placeholder="APP_USR-..."><div class="hint">A chave secreta fica só no servidor, nunca nesta página.</div></div>
-    <p style="margin:0 0 12px">${s.gateway.publicKey ? '<span class="badge ok">Chave salva</span>' : '<span class="badge warn">Ainda não conectado</span>'} <span class="hint">A conexão automática com o gateway entra na próxima etapa.</span></p>
+    <p style="margin:0 0 12px">${s.gateway.publicKey ? '<span class="badge ok">Chave salva</span>' : '<span class="badge warn">Ainda não conectado</span>'} <span class="hint">Com a chave salva e as Functions publicadas, Pix e cartão passam pelo Mercado Pago.</span></p>
     <button class="btn dark">Salvar gateway</button>
   </form>
   <div class="card"><h2>Formas de pagamento</h2>
     <div class="set-row"><span>Pix (QR Code e copia e cola)</span><span class="badge ok">Ativo</span></div>
-    <div class="set-row"><span>Cartão de crédito e boleto</span><span class="badge">Com o Mercado Pago (próxima etapa)</span></div>
+    <div class="set-row"><span>Cartão de crédito (Mercado Pago)</span>${s.gateway.publicKey ? `<label style="display:flex;gap:8px;align-items:center;font-size:14px"><input type="checkbox" ${s.methods.cartao?'checked':''} onchange="A.method('cartao',this.checked)"> Ativo</label>` : `<span class="badge warn">Salve a chave pública primeiro</span>`}</div>
     <div class="grid2" style="margin-top:12px"><div class="field"><label class="f" for="m-i">Parcelas sem juros</label><input class="in" id="m-i" type="number" min="1" max="12" value="${+s.installments}" onchange="A.setNum('installments',this.value)"></div>
     <div class="field"><label class="f" for="m-pd">Desconto no Pix (%)</label><input class="in" id="m-pd" type="number" min="0" max="30" value="${+s.pixDiscount}" onchange="A.setNum('pixDiscount',this.value)"></div></div>
   </div></div></div>
@@ -1640,10 +1668,11 @@ const A = {
     const me = S.customers.find(x => x.id === S.session.customerId);
     const T = cartTotals();
     for (const it of S.cart){ const p = prod(it.productId); const v = p && p.variants.find(x => x.id === it.variantId); if (!v || v.stock < it.qty) { toast("Um item do carrinho ficou sem estoque. Revise o carrinho."); return go("carrinho"); } }
-    const method = "pix";
+    const pmEl = document.querySelector('#ck input[name="pm"]:checked');
+    const method = pmEl && pmEl.value === "cartao" && cardOn() ? "cartao" : "pix";
     const address = {cep:val("a-cep"), rua:val("a-rua"), numero:val("a-num"), comp:val("a-comp"), bairro:val("a-bai"), cidade:val("a-cid"), uf:val("a-uf").toUpperCase()};
     me.name = val("c-name"); me.cpf = val("c-cpf"); me.phone = val("c-ph"); me.address = address;
-    const pixOff = S.settings.pixDiscount ? r2(T.total * S.settings.pixDiscount/100) : 0;
+    const pixOff = method === "pix" && S.settings.pixDiscount ? r2(T.total * S.settings.pixDiscount/100) : 0;
     const items = S.cart.map(it => { const p = prod(it.productId); const v = p.variants.find(x => x.id === it.variantId); const c = colorById(p, v.colorId); return {productId:p.id, name:p.name, color:c ? c.name : "", colorId:v.colorId, hex:c ? c.hex : "", size:v.size, qty:it.qty, price:unitPrice(p, v), shape:p.shape}; });
     const now = Date.now();
     const o = {num:0, createdAt:now, customerId:me.id, name:me.name, email:me.email, phone:me.phone, cpf:me.cpf, address, items,
@@ -1673,7 +1702,25 @@ const A = {
     const fallback = () => { el.focus(); el.select(); let done = false; try { done = document.execCommand("copy"); } catch(e){} done ? ok() : toast("Código selecionado. Use Ctrl+C para copiar."); };
     if (navigator.clipboard) navigator.clipboard.writeText(el.value).then(ok, fallback); else fallback();
   },
-  newPix(num){ const o = S.orders.find(x => x.num === num); o.pixSeq = (o.pixSeq || 0) + 1; o.pixExpires = Date.now() + 30*60e3; save(); render(); },
+  async mpPix(num, retry){
+    if (retry){ delete mpErr[num]; render(); }
+    if (mpBusy[num]) return; mpBusy[num] = true;
+    try { await callFn("createPayment", {orderNum:num, method:"pix"}); }
+    catch(e){ console.error(e); mpErr[num] = fnMsg(e); render(); }
+    finally { mpBusy[num] = false; }
+  },
+  async payCard(num, formData){
+    const msg = document.getElementById("mp-card-msg"); if (msg) msg.textContent = "";
+    let r;
+    try {
+      r = await callFn("createPayment", {orderNum:num, method:"cartao", card:{token:formData.token, payment_method_id:formData.payment_method_id, issuer_id:formData.issuer_id, installments:formData.installments, payer:formData.payer}});
+    } catch(e){ console.error(e); if (msg) msg.textContent = fnMsg(e); throw e; }
+    if (r.status === "approved"){ toast("Pagamento aprovado"); return; }
+    if (r.status === "in_process" || r.status === "pending"){ if (msg){ msg.style.color = "inherit"; msg.textContent = "Pagamento em análise. Avisamos por e-mail assim que for aprovado."; } return; }
+    if (msg) msg.textContent = cardMsg(r.detail);
+    throw new Error("Pagamento recusado");
+  },
+  newPix(num){ if (mpOn()){ toast("Gerando novo código Pix..."); return A.mpPix(num, true); } const o = S.orders.find(x => x.num === num); o.pixSeq = (o.pixSeq || 0) + 1; o.pixExpires = Date.now() + 30*60e3; save(); render(); },
   /* admin auth */
   async admIn(e){
     e.preventDefault();
@@ -1735,16 +1782,29 @@ Status: ${esc(o.payment.status)}</div></div><div class="acts"><button class="btn
   },
   refund(n){
     const o = S.orders.find(x => x.num === n); closeMenus();
+    const viaMp = !!(fn && o.payment.mpPaymentId);
+    const left = r2(o.total - (o.payment.refunded||0));
+    refundReq = uid() + uid();
     modal(`<h2>Reembolsar pedido #${o.num}</h2><form onsubmit="A.doRefund(event,${n})">
-      <div class="field"><label class="f" for="rf-v">Valor do reembolso (R$)</label><input class="in" id="rf-v" type="number" step="0.01" min="0.01" max="${o.total}" value="${o.total.toFixed(2)}" required><div class="hint">Pago: ${brl(o.total)} via ${o.method==="pix"?"Pix":o.method==="cartao"?"cartão":"boleto"}.</div></div>
+      <div class="field"><label class="f" for="rf-v">Valor do reembolso (R$)</label><input class="in" id="rf-v" type="number" step="0.01" min="0.01" max="${left}" value="${left.toFixed(2)}" required><div class="hint">Pago: ${brl(o.total)} via ${o.method==="pix"?"Pix":o.method==="cartao"?"cartão":"boleto"}.${o.payment.refunded ? " Já reembolsado: " + brl(o.payment.refunded) + "." : ""}</div></div>
       <div class="field"><label style="display:flex;gap:8px;align-items:center;font-size:14px"><input type="checkbox" id="rf-s" checked> Devolver os itens ao estoque</label></div>
       <div class="field"><label style="display:flex;gap:8px;align-items:center;font-size:14px"><input type="checkbox" id="rf-m" checked> Avisar o cliente por e-mail</label></div>
-      <div class="sim">Devolva o valor ao cliente pelo app do banco (Pix para a chave dele) e registre aqui. Com o Mercado Pago, o estorno passa a sair direto do painel.</div>
-      <div class="acts"><button type="button" class="btn" onclick="closeModal()">Cancelar</button><button class="btn dark">Registrar reembolso</button></div></form>`);
+      <div class="sim">${viaMp ? "O valor volta para o cliente pelo Mercado Pago, no mesmo meio de pagamento usado na compra. O e-mail só sai depois que o Mercado Pago confirmar o estorno." : "Este pedido não foi pago pelo Mercado Pago. Devolva o valor ao cliente pelo app do banco (Pix para a chave dele) e registre aqui."}</div>
+      <div class="acts"><button type="button" class="btn" onclick="closeModal()">Cancelar</button><button class="btn dark">${viaMp ? "Reembolsar pelo Mercado Pago" : "Registrar reembolso"}</button></div></form>`);
   },
-  doRefund(e, n){
+  async doRefund(e, n){
     e.preventDefault(); const o = S.orders.find(x => x.num === n);
-    const v = Math.min(o.total, +$("#rf-v").value || 0);
+    const left = r2(o.total - (o.payment.refunded||0));
+    const v = Math.min(left, r2(+$("#rf-v").value || 0));
+    if (!(v > 0)) return toast("Informe um valor para reembolsar.");
+    if (fn && o.payment.mpPaymentId){
+      const btn = e.submitter; if (btn){ btn.disabled = true; btn.textContent = "Enviando ao Mercado Pago..."; }
+      try {
+        const r = await callFn("refundOrder", {orderNum:n, amount:v, restock:$("#rf-s").checked, notify:$("#rf-m").checked, requestId:refundReq});
+        closeModal(); toast(r.status === "approved" ? "Reembolso de " + brl(v) + " realizado" : "Reembolso de " + brl(v) + " enviado. O Mercado Pago confirma em instantes.");
+      } catch(err){ console.error(err); toast(fnMsg(err)); refundReq = uid() + uid(); if (btn){ btn.disabled = false; btn.textContent = "Reembolsar pelo Mercado Pago"; } }
+      return;
+    }
     o.payment.refunded = r2((o.payment.refunded||0) + v);
     if (o.payment.refunded >= o.total) o.payment.status = "reembolsado";
     if ($("#rf-s").checked) o.items.forEach(it => { const p = prod(it.productId); const vr = p && p.variants.find(x => x.colorId === it.colorId && x.size === it.size); if (vr) vr.stock = (+vr.stock||0) + it.qty; });
